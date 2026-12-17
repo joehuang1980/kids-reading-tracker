@@ -190,8 +190,8 @@ async function lookupBook() {
       _book = book;
       $('bookTitle').textContent = book.title;
       $('bookMeta').textContent  = [book.authors, book.publisher].filter(Boolean).join('　·　');
-      if (book.thumbnail) _showCover(book.thumbnail);
-      else _offerCoverCapture();
+      if (!book.thumbnail) book.thumbnail = openLibraryCoverUrl(isbn);   // 書目沒附封面，試 Open Library 封面圖庫
+      _showCover(book.thumbnail);
       $('result').classList.remove('hidden');
       showStatus(`已找到書籍資料（來源：${book.source ?? '—'}）。`, 'success');
       if (isEnglishBook(isbn, book)) _startArLookup(isbn);
