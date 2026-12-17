@@ -1,18 +1,25 @@
-// Book lookup (Google Books / Open Library / 全國新書資訊網 / 博客來) + Google Apps Script integration (Stage 7–8, 13–14)
+// Book lookup (Google Books / Open Library / 全國新書資訊網 / 博客來 / 誠品) + Google Apps Script integration (Stage 7–8, 13–14)
 
 // Stage 13–14: fetch book metadata including cover, author, publisher
 // 依序查詢多個來源，中文書在 Google Books 常查不到，因此加上：
 //   1. Google Books
 //   2. Open Library（部分中文書）
 //   3. Apps Script 代查：全國新書資訊網 → Google Books（帶金鑰）→ 博客來
+//   4. 誠品網路書店（前面都查不到時）
 // 任一來源找到書名就回傳；全部失敗且都是網路錯誤時拋出錯誤，讓畫面顯示「無法連線」。
+// 找到的書沒有封面時，再到誠品找封面（台灣出版的書 Google Books 大多沒有封面）。
 async function fetchBookByIsbn(isbn) {
-  const sources = [fetchFromGoogleBooks, fetchFromOpenLibrary, fetchFromTaiwanSources];
+  const sources = [fetchFromGoogleBooks, fetchFromOpenLibrary, fetchFromTaiwanSources, fetchFromEslite];
   let errors = 0;
   for (const source of sources) {
     try {
       const book = await source(isbn);
-      if (book?.title) return book;
+      if (!book?.title) continue;
+      if (!book.thumbnail && source !== fetchFromEslite) {
+        try { book.thumbnail = (await fetchFromEslite(isbn))?.thumbnail ?? ''; }
+        catch (err) { console.warn('[book lookup] eslite cover failed:', err); }
+      }
+      return book;
     } catch (err) {
       errors++;
       console.warn(`[book lookup] ${source.name} failed:`, err);
@@ -83,6 +90,35 @@ async function fetchFromTaiwanSources(isbn) {
     thumbnail: (b.thumbnail ?? '').replace(/^http:/, 'https:'),
     source:    b.source ?? '台灣書目',
   };
+}
+
+// 誠品網路書店的公開搜尋 API（允許跨網域），只採用 ISBN 完全相符的書
+const ESLITE_IMG = 'https://s.eslite.com';
+async function fetchFromEslite(isbn) {
+  const data = await fetchJson(
+    `https://athena.eslite.com/api/v2/search?q=${encodeURIComponent(isbn)}&size=10&start=0`);
+  const hits = (data.hits?.hit ?? []).map(h => h.fields ?? {})
+    .filter(f => f.isbn === isbn || f.ean === isbn || f.isbn10 === isbn);
+  const f = hits.find(x => !x.is_ebook) ?? hits[0];
+  if (!f?.name) return null;
+
+  const photo = String(f.product_photo_url ?? '');
+  const title = String(f.name).trim();
+  return {
+    title,
+    authors:   (f.author ?? []).join('、'),
+    publisher: (f.manufacturer ?? []).join('、'),
+    thumbnail: !photo ? '' : /^https:\/\//.test(photo) ? photo
+               : ESLITE_IMG + _encodePath(photo.startsWith('/') ? photo : '/' + photo),
+    // 書名沒有中日韓文字就當英文書（台灣出版的英文童書也要查 AR 字數）
+    language:  /[\u3040-\u30ff\u3400-\u9fff\uac00-\ud7af]/.test(title) ? 'zh' : 'en',
+    source:    '誠品網路書店',
+  };
+}
+
+// 路徑裡可能有中文檔名；已經編碼過的就不再重複編碼
+function _encodePath(path) {
+  try { return encodeURI(decodeURI(path)); } catch { return encodeURI(path); }
 }
 
 // Open Library 封面圖庫：不需金鑰；default=false 讓沒有封面時回 404（畫面會改提供拍照）
