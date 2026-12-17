@@ -1,5 +1,5 @@
 // Service Worker — PWA offline support (Stage 15–16)
-const CACHE = 'reading-tracker-v8';
+const CACHE = 'reading-tracker-v9';
 const STATIC = [
   './',
   './index.html',
@@ -40,7 +40,8 @@ self.addEventListener('fetch', e => {
   // Never intercept API calls — let them fail naturally for offline detection
   if (url.hostname.includes('googleapis.com') ||
       url.hostname.includes('script.google.com') ||
-      url.hostname.includes('openlibrary.org')) {
+      url.hostname.includes('openlibrary.org') ||
+      url.hostname.includes('athena.eslite.com')) {
     return;
   }
 
