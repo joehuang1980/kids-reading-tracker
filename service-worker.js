@@ -1,5 +1,5 @@
 // Service Worker — PWA offline support (Stage 15–16)
-const CACHE = 'reading-tracker-v6';
+const CACHE = 'reading-tracker-v8';
 const STATIC = [
   './',
   './index.html',

@@ -38,6 +38,7 @@ window.addEventListener('online', _qFlush);
 // ─── State ─────────────────────────────────────────────────────────────────
 let _book     = null;  // { title, authors, publisher, thumbnail, language, source }
 let _cover    = null;  // 自行拍攝的書封（JPEG data URL）
+let _arCover  = '';    // 查不到書目時，AR BookFinder 提供的封面網址
 let _ar       = null;  // 英文書 AR 字數查詢：{ isbn, promise, result }
 let _scanning = false;
 
@@ -67,6 +68,7 @@ function resetBookResult() {
   $('manualTitle').value = '';
 
   _cover = null;
+  _arCover = '';
   _ar    = null;
   $('coverCaptureBox').classList.add('hidden');
   $('coverPreview').src = '';
@@ -90,7 +92,7 @@ function _showCover(src) {
     img.classList.add('hidden');
     $('coverPh').classList.remove('hidden');
     if (_book) _book.thumbnail = '';
-    _offerCoverCapture();
+    if (!_useArCover()) _offerCoverCapture();
   };
   img.src = src;
   img.classList.remove('hidden');
@@ -120,10 +122,33 @@ async function handleCoverFile(e) {
   }
 }
 
+// 書目沒有可用的封面時，改用 AR BookFinder 的封面；有用上就回傳 true
+function _useArCover() {
+  const c = _ar?.result?.cover;
+  if (!c || _cover) return false;
+  if (_book) {
+    if (_book.thumbnail || $('bookCover').getAttribute('src') === c) return false;
+    _book.thumbnail = c;
+    _showCover(c);
+    return true;
+  }
+  const prev = $('coverPreview');
+  prev.onerror = () => {             // AR 封面也載不到，就清掉
+    if (prev.getAttribute('src') !== c) return;
+    _arCover = '';
+    prev.classList.add('hidden');
+  };
+  _arCover = c;
+  prev.src = c;
+  prev.classList.remove('hidden');
+  $('coverHint').textContent = '已從 AR BookFinder 找到書封，也可以自己拍一張。';
+  return true;
+}
+
 // ─── 英文書 AR 字數 ────────────────────────────────────────────────────────
 function _startArLookup(isbn) {
   const box = $('arBox');
-  box.textContent = '📏 正在查詢 AR BookFind 字數…';
+  box.textContent = '📏 正在查詢 AR BookFinder 字數…';
   box.classList.remove('hidden');
 
   const state = { isbn, result: undefined };
@@ -140,14 +165,15 @@ function _startArLookup(isbn) {
 function _renderAr(ar) {
   const box = $('arBox');
   if (!ar) {
-    box.textContent = '📏 AR BookFind 查不到這本書，字數不會記錄。';
+    box.textContent = '📏 AR BookFinder 查不到這本書，字數不會記錄。';
     return;
   }
   // 其他來源都查不到書名時，用 AR 的書名
   if (!_book && ar.title && !$('manualTitle').value.trim()) $('manualTitle').value = ar.title;
+  _useArCover();
 
   const parts = [];
-  parts.push(ar.wordCount ? `📏 AR 字數：${ar.wordCount.toLocaleString()} 字` : '📏 AR BookFind 沒有這本書的字數');
+  parts.push(ar.wordCount ? `📏 AR 字數：${ar.wordCount.toLocaleString()} 字` : '📏 AR BookFinder 沒有這本書的字數');
   if (ar.atosLevel) parts.push(`ATOS ${ar.atosLevel}`);
   if (ar.arPoints)  parts.push(`${ar.arPoints} 點`);
   box.textContent = parts.join('　·　');
@@ -190,8 +216,8 @@ async function lookupBook() {
       _book = book;
       $('bookTitle').textContent = book.title;
       $('bookMeta').textContent  = [book.authors, book.publisher].filter(Boolean).join('　·　');
-      if (book.thumbnail) _showCover(book.thumbnail);
-      else _offerCoverCapture();
+      if (!book.thumbnail) book.thumbnail = openLibraryCoverUrl(isbn);   // 書目沒附封面，試 Open Library 封面圖庫
+      _showCover(book.thumbnail);
       $('result').classList.remove('hidden');
       showStatus(`已找到書籍資料（來源：${book.source ?? '—'}）。`, 'success');
       if (isEnglishBook(isbn, book)) _startArLookup(isbn);
@@ -234,7 +260,7 @@ async function handleSubmit() {
     reader,
     authors:   _book?.authors   ?? '',
     publisher: _book?.publisher ?? '',
-    thumbnail: _cover || _book?.thumbnail || '',
+    thumbnail: _cover || _book?.thumbnail || _arCover || '',
     wordCount,
     submittedAt: new Date().toISOString(),
   };

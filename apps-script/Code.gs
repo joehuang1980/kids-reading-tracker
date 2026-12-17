@@ -145,7 +145,7 @@ function doGet(e) {
 // 回傳 { book: { title, authors, publisher, thumbnail, source } } 或 { book: null }
 // 診斷：在瀏覽器開啟 <Web App URL>?action=lookup&isbn=978...&debug=1
 //       會略過快取，並在 trace 中列出每個網址的回應狀態與內容片段。
-var LOOKUP_VERSION = 4;
+var LOOKUP_VERSION = 5;
 var _trace = null;
 
 function lookupBook(isbn, debug) {
@@ -210,12 +210,13 @@ var _FETCH_OPTS = {
   },
 };
 
-// ─── 英文書字數（AR BookFind）─────────────────────────────────────────────
-// 流程：選擇使用者身分（usertype.aspx）→ 首頁快速搜尋 ISBN → 書籍詳細頁讀取字數。
-// 欄位 ID 參考 github.com/anthonator/ar-book-finder（如 lblWordCount、txtKeyWords、btnDoIt）。
-// 回傳 { ar: { wordCount, title, author, atosLevel, arPoints, site } } 或 { ar: null }
+// ─── 英文書字數（AR BookFinder）─────────────────────────────────────────────
+// 2026 年底網站改版為新的「AR BookFinder」（舊的 usertype.aspx / default.aspx 已 404）。
+// 新流程：GET /UserType 取得防偽 token → POST /UserType?handler=Select 選「家長」身分
+//        → GET /Search?q=ISBN → 第一個 /BookDetail/N 連結 → 讀屬性表格的 Word count。
+// 回傳 { ar: { wordCount, title, author, atosLevel, arPoints, cover, site } } 或 { ar: null }
 // 診斷：<Web App URL>?action=ar&isbn=978...&debug=1
-var AR_SITES = ['https://www.arbookfind.com/', 'https://www.arbookfind.co.uk/'];
+var AR_SITES = ['https://www.arbookfind.com', 'https://www.arbookfind.co.uk'];
 
 function lookupArBook(isbn, debug) {
   isbn = String(isbn || '').replace(/[^0-9Xx]/g, '').toUpperCase();
@@ -223,7 +224,8 @@ function lookupArBook(isbn, debug) {
 
   _trace = debug ? [] : null;
   var cache = CacheService.getScriptCache();
-  var hit   = debug ? null : cache.get('ar:' + isbn);
+  var key   = 'ar' + LOOKUP_VERSION + ':' + isbn;   // 改版後換新的快取鍵，舊的「查不到」不會沿用
+  var hit   = debug ? null : cache.get(key);
   if (hit) return { ar: JSON.parse(hit), v: LOOKUP_VERSION };
 
   // AR 可能只登錄 ISBN-10 或 ISBN-13，兩種都試
@@ -233,14 +235,12 @@ function lookupArBook(isbn, debug) {
 
   var result = null;
   for (var i = 0; i < AR_SITES.length && !result; i++) {
-    for (var j = 0; j < queries.length && !result; j++) {
-      try { result = _arSearch(AR_SITES[i], queries[j]); }
-      catch (err) { _note('ar ' + AR_SITES[i] + ' error: ' + err); }
-    }
+    try { result = _arSearch(AR_SITES[i], queries); }
+    catch (err) { _note('ar ' + AR_SITES[i] + ' error: ' + err); }
   }
 
   // 查到快取 6 小時；查不到快取 1 小時，避免重複打擾網站
-  cache.put('ar:' + isbn, JSON.stringify(result), result ? 21600 : 3600);
+  cache.put(key, JSON.stringify(result), result ? 21600 : 3600);
   var out = { ar: result, v: LOOKUP_VERSION };
   if (_trace) out.trace = _trace;
   return out;
@@ -258,101 +258,118 @@ function testArLookup() {
   });
 }
 
-// 網站偶爾會回「An error has occurred. Please try your request again.」
-// （同樣的表單內容再送一次就會成功），所以選身分、搜尋這兩步各最多試 AR_TRIES 次。
+// 網站偶爾暫時出錯，選身分、搜尋各最多試 AR_TRIES 次
 var AR_TRIES = 3;
 
-function _arIsError(s) {
-  return /bookfindererror/i.test(s.lastUrl);
-}
-
-// 選擇使用者身分，成功回傳之後拿到的頁面 HTML；失敗回傳 null
+// 選擇使用者身分（家長）；成功回傳 true
 function _arChooseUserType(s, base) {
   for (var t = 0; t < AR_TRIES; t++) {
     if (t > 0) { _note('ar: 選擇身分失敗，重試第 ' + t + ' 次'); Utilities.sleep(500); }
-    var html = s.get(base + 'usertype.aspx');
-    if (t === 0) _traceInputs('usertype', html);
-    if (!html || _arIsError(s)) continue;
-    if (!/type=["']?radio/i.test(html)) return html;   // 已經選過身分
+    var html = s.get(base + '/UserType?returnUrl=%2F');
+    if (!html) continue;
+    var form = _arUserTypeForm(html, 'Parent') || _arUserTypeForm(html, 'Student');
+    if (!form) { _note('ar: 身分頁找不到選擇表單'); continue; }
+    var done = s.post(_absUrl(form.action, s.lastUrl), form.fields);
+    if (done !== null && !/\/UserType/i.test(s.lastUrl)) return true;
+  }
+  return false;
+}
 
-    var form  = _aspForm(html);
-    var radio = _pickRadio(html, [/parent/i, /student/i]);
-    if (radio) form.fields[radio.name] = radio.value;
-    _addSubmit(html, form.fields, null);
-    html = s.post(_absUrl(form.action || 'usertype.aspx', s.lastUrl), form.fields);
-    if (html && !_arIsError(s)) return html;
+// 找出 userType=type 的那個 <form>，回傳 { action, fields }（含 __RequestVerificationToken）
+function _arUserTypeForm(html, type) {
+  var re = /<form\b[^>]*>[\s\S]*?<\/form>/gi, m;
+  while ((m = re.exec(html))) {
+    var block = m[0];
+    var fields = {};
+    (block.match(/<input\b[^>]*>/gi) || []).forEach(function(tag) {
+      var name = _attr(tag, 'name');
+      if (name) fields[name] = _attr(tag, 'value') || '';
+    });
+    if (fields.userType !== type) continue;
+    if (!fields.__RequestVerificationToken) {
+      var tok = html.match(/name=["']__RequestVerificationToken["'][^>]*value=["']([^"']+)["']/i);
+      if (tok) fields.__RequestVerificationToken = tok[1];
+    }
+    var action = _attr(block.match(/<form\b[^>]*>/i)[0], 'action') || '/UserType?handler=Select';
+    return { action: action, fields: fields };
   }
   return null;
 }
 
-// 快速搜尋 ISBN，成功回傳搜尋結果（或詳細頁）HTML；失敗回傳 null
-function _arQuickSearch(s, base, isbn, html) {
+// 搜尋 ISBN，回傳第一本書的詳細頁網址；查不到回傳 ''；連線失敗回傳 null
+function _arFindDetail(s, base, isbn) {
   for (var t = 0; t < AR_TRIES; t++) {
     if (t > 0) { _note('ar: 搜尋失敗，重試第 ' + t + ' 次'); Utilities.sleep(500); }
-    if (!html || html.indexOf('txtKeyWords') < 0) html = s.get(base + 'default.aspx');
-    if (!html || html.indexOf('txtKeyWords') < 0) html = _arChooseUserType(s, base);  // 身分失效就重選
-    if (!html || html.indexOf('txtKeyWords') < 0) { html = null; continue; }
-    if (t === 0) _traceInputs('search', html);
-
-    var form = _aspForm(html);
-    var kw   = _inputById(html, 'txtKeyWords');
-    form.fields[kw ? kw.name : 'ctl00$ContentPlaceHolder1$txtKeyWords'] = isbn;
-    _addSubmit(html, form.fields, 'btnDoIt');
-    var result = s.post(_absUrl(form.action || 'default.aspx', s.lastUrl), form.fields);
-    if (result && !_arIsError(s)) return result;
-    html = null;   // 下一次重新取得搜尋表單
+    var html = s.get(base + '/Search?q=' + encodeURIComponent(isbn));
+    if (/\/UserType/i.test(s.lastUrl)) {          // 身分失效，重選後再搜尋
+      if (!_arChooseUserType(s, base)) return null;
+      continue;
+    }
+    if (!html) continue;
+    var link = html.match(/href=["'](\/BookDetail\/\d+[^"']*)["']/i);
+    if (link) return _absUrl(_decode(link[1]), s.lastUrl);
+    _note('ar: ' + isbn + ' 搜尋結果沒有書籍');
+    return '';
   }
   return null;
 }
 
-function _arSearch(base, isbn) {
+function _arSearch(base, queries) {
   var s = _session('en-US,en;q=0.9');
 
-  // 1. 選擇使用者身分（第一次進站時網站會要求）
-  var html = _arChooseUserType(s, base);
-  if (!html) { _note('ar: ' + base + ' 選擇身分一直失敗'); return null; }
+  // 1. 選擇使用者身分（沒選的話搜尋會被導回身分頁）
+  if (!_arChooseUserType(s, base)) { _note('ar: ' + base + ' 選擇身分一直失敗'); return null; }
 
-  // 2. 快速搜尋
-  html = _arQuickSearch(s, base, isbn, html);
-  if (!html) { _note('ar: ' + base + ' 搜尋一直失敗'); return null; }
-
-  // 3. 書籍詳細頁（只有一筆結果時，網站可能直接顯示詳細頁）
-  if (!/lblWordCount/.test(html)) {
-    var link = html.match(/href=["']([^"']*bookdetail\.aspx[^"']*)["']/i);
-    if (!link) { _note('ar: ' + isbn + ' 搜尋結果沒有書籍'); return null; }
-    html = s.get(_absUrl(_decode(link[1]), s.lastUrl));
-    if (!html) { _note('ar: 詳細頁沒有回應'); return null; }
+  // 2. 搜尋 ISBN（13 碼查不到再試 10 碼）
+  var url = '';
+  for (var i = 0; i < queries.length && !url; i++) {
+    url = _arFindDetail(s, base, queries[i]);
+    if (url === null) { _note('ar: ' + base + ' 搜尋一直失敗'); return null; }
   }
+  if (!url) return null;
 
-  var wordCount = parseInt(_textById(html, 'lblWordCount').replace(/[^\d]/g, ''), 10) || null;
-  var title     = _arTitle(html);
+  // 3. 書籍詳細頁
+  var html = s.get(url);
+  if (!html) { _note('ar: 詳細頁沒有回應'); return null; }
+
+  var wordCount = parseInt(_arRow(html, 'Word count').replace(/[^\d]/g, ''), 10) || null;
+  var title     = _arText(html, 'bd-title');
   if (!wordCount && !title) { _note('ar: 詳細頁找不到字數與書名'); return null; }
+
+  var cover = html.match(/<img\b[^>]*class=["'][^"']*bd-cover-img[^>]*>/i);
+  cover = cover ? (_attr(cover[0], 'src') || '') : '';
+  if (cover && !/^https:\/\//i.test(cover)) cover = '';   // 只用 https 的完整網址
 
   return {
     wordCount: wordCount,
     title:     title,
-    author:    _textById(html, 'lblAuthor').replace(/^by\s+/i, ''),
-    atosLevel: _textById(html, 'lblBookLevel'),
-    arPoints:  _textById(html, 'lblPoints'),
+    author:    _arText(html, 'bd-author').replace(/^by\s+/i, ''),
+    atosLevel: _arRow(html, 'ATOS level'),
+    arPoints:  _arRow(html, 'AR points'),
+    cover:     cover,
     site:      base,
   };
 }
 
-// 書名：先找 id 含 Title 的元素（如 lblBookTitle），再找 detailTable 內第一個 <strong>
-function _arTitle(html) {
-  var clean = function(t) { return _decode(t.replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim(); };
-  var re = /<(span|a|td|div|h\d|strong)\b[^>]*id=["'][^"']*title[^"']*["'][^>]*>([\s\S]*?)<\/\1>/gi, m;
-  while ((m = re.exec(html))) {
-    var t = clean(m[2]);
-    if (t) return t;
-  }
-  var i = html.search(/id=["'][^"']*detailTable["']/i);
-  if (i < 0) return '';
-  m = html.slice(i).match(/<strong[^>]*>([\s\S]*?)<\/strong>/i);
-  return m ? clean(m[1]) : '';
+// 屬性表格：<th>Word count:</th><td>77508</td>
+function _arRow(html, label) {
+  var re = new RegExp('<th[^>]*>\\s*' + label + ':?\\s*</th>\\s*<td[^>]*>([\\s\\S]*?)</td>', 'i');
+  var m = html.match(re);
+  return m ? _arClean(m[1]) : '';
 }
 
-// ─── 診斷用：列出頁面上的表單欄位、送出的欄位（長字串只顯示長度）───
+// 依 class 取元素文字（例如 <h1 class="bd-title">）
+function _arText(html, cls) {
+  var re = new RegExp('<(h\\d|p|span|div)\\b[^>]*class=["\'][^"\']*\\b' + cls + '\\b[^"\']*["\'][^>]*>([\\s\\S]*?)</\\1>', 'i');
+  var m = html.match(re);
+  return m ? _arClean(m[2]) : '';
+}
+
+function _arClean(s) {
+  return _decode(String(s).replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim();
+}
+
+// ─── 診斷用：送出的欄位（長字串只顯示長度）───
 function _summarizeFields(fields) {
   var out = {};
   Object.keys(fields).forEach(function(k) {
@@ -362,77 +379,9 @@ function _summarizeFields(fields) {
   return out;
 }
 
-function _traceInputs(label, html) {
-  if (!_trace || !html) return;
-  var forms = (html.match(/<form\b[^>]*>/gi) || []).map(function(t) {
-    return { id: _attr(t, 'id'), action: _attr(t, 'action') };
-  });
-  var tags = (html.match(/<(input|select|button)\b[^>]*>/gi) || []).map(function(t) {
-    var v = _attr(t, 'value') || '';
-    return [(t.match(/^<(\w+)/) || [])[1], _attr(t, 'type'), _attr(t, 'name'), _attr(t, 'id'),
-            v.length > 30 ? '(' + v.length + ' chars)' : v].join(' | ');
-  });
-  var postbacks = (html.match(/__doPostBack\([^)]*\)/g) || []).slice(0, 10);
-  _trace.push({ page: label, forms: forms, inputs: tags, postbacks: postbacks });
-}
-
-// ─── ASP.NET 表單小工具 ───
 function _attr(tag, name) {
   var m = tag.match(new RegExp('\\s' + name + '\\s*=\\s*(?:"([^"]*)"|\'([^\']*)\'|([^\\s>]+))', 'i'));
   return m ? _decode(m[1] !== undefined ? m[1] : (m[2] !== undefined ? m[2] : m[3])) : null;
-}
-
-function _inputs(html, type) {
-  var tags = html.match(/<input\b[^>]*>/gi) || [];
-  return tags.filter(function(t) { return (_attr(t, 'type') || 'text').toLowerCase() === type; })
-             .map(function(t) { return { name: _attr(t, 'name'), value: _attr(t, 'value') || '', id: _attr(t, 'id') || '', tag: t }; })
-             .filter(function(x) { return x.name; });
-}
-
-// 取得第一個 <form> 的 action 與所有 hidden 欄位（__VIEWSTATE、__EVENTVALIDATION 等）
-function _aspForm(html) {
-  var formTag = (html.match(/<form\b[^>]*>/i) || [''])[0];
-  var fields  = {};
-  _inputs(html, 'hidden').forEach(function(x) { fields[x.name] = x.value; });
-  return { action: formTag ? _attr(formTag, 'action') : '', fields: fields };
-}
-
-function _inputById(html, idPart) {
-  var tags = html.match(/<input\b[^>]*>/gi) || [];
-  for (var i = 0; i < tags.length; i++) {
-    var id = _attr(tags[i], 'id') || '';
-    if (id.indexOf(idPart) >= 0) return { name: _attr(tags[i], 'name'), value: _attr(tags[i], 'value') || '' };
-  }
-  return null;
-}
-
-function _pickRadio(html, prefs) {
-  var radios = _inputs(html, 'radio');
-  for (var i = 0; i < prefs.length; i++) {
-    for (var j = 0; j < radios.length; j++) {
-      if (prefs[i].test(radios[j].id) || prefs[i].test(radios[j].value)) return radios[j];
-    }
-  }
-  return radios[0] || null;
-}
-
-// 加上送出按鈕；沒有 submit 按鈕時改用 __doPostBack 的目標
-function _addSubmit(html, fields, idPart) {
-  var btn = idPart ? _inputById(html, idPart) : null;
-  if (!btn) {
-    var subs = _inputs(html, 'submit').concat(_inputs(html, 'image'));
-    // 優先選名稱或文字像「送出」的按鈕，避免按到語言切換等其他按鈕
-    btn = subs.filter(function(x) { return /submit|continue|go\b|ok\b/i.test(x.name + ' ' + x.id + ' ' + x.value); })[0]
-       || subs[0] || null;
-  }
-  if (btn && btn.name) { fields[btn.name] = btn.value || 'Submit'; return; }
-  var pb = _decode(html).match(/__doPostBack\(\s*['"]([^'"]+)['"]/);
-  if (pb) { fields.__EVENTTARGET = pb[1]; fields.__EVENTARGUMENT = ''; }
-}
-
-function _textById(html, idPart) {
-  var m = html.match(new RegExp('<(span|td|div|a)\\b[^>]*id=["\'][^"\']*' + idPart + '["\'][^>]*>([\\s\\S]*?)</\\1>', 'i'));
-  return m ? _decode(m[2].replace(/<[^>]+>/g, ' ')).replace(/\s+/g, ' ').trim() : '';
 }
 
 function _isbn13to10(isbn) {
@@ -656,7 +605,8 @@ function _decode(s) {
   return String(s)
     .replace(/&amp;/g, '&').replace(/&lt;/g, '<').replace(/&gt;/g, '>')
     .replace(/&quot;/g, '"').replace(/&#39;/g, "'")
-    .replace(/&#(\d+);/g, function(_, n) { return String.fromCharCode(+n); });
+    .replace(/&#(\d+);/g, function(_, n) { return String.fromCharCode(+n); })
+    .replace(/&#x([0-9a-f]+);/gi, function(_, n) { return String.fromCharCode(parseInt(n, 16)); });
 }
 
 // One-time helper: run manually in Apps Script editor to clear all data rows

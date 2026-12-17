@@ -85,6 +85,11 @@ async function fetchFromTaiwanSources(isbn) {
   };
 }
 
+// Open Library 封面圖庫：不需金鑰；default=false 讓沒有封面時回 404（畫面會改提供拍照）
+function openLibraryCoverUrl(isbn) {
+  return `https://covers.openlibrary.org/b/isbn/${encodeURIComponent(isbn)}-M.jpg?default=false`;
+}
+
 // 英文書 AR BookFind 資料（字數等），由 Apps Script 代查；查不到回傳 null
 async function fetchArInfo(isbn) {
   if (!CONFIG.APPS_SCRIPT_URL) return null;
